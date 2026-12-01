@@ -88,6 +88,16 @@ public class GameRenderer implements GLSurfaceView.Renderer {
     private int ringVbo, ringIbo, ringICount;
     private TrackData ringFor = null;
     private float farPlane = 950f;
+
+    // ---- v2.4: full track scenery exported from the web version (GLES 3 instancing) ----
+    private boolean gl3 = false;
+    private SceneData scene = null;
+    private TrackData sceneFor = null;
+    private int progInst, uiVP, uiCamPos, uiSunDir, uiFogColor, uiFogDensity, uiEmissive, uiHasTex, uiTex, uiSpec, uiExposure, uiUnlit, uiAlpha;
+    private int instVbo;
+    private static final int INST_CAP = 24000;
+    private final FloatBuffer instBuf = ByteBuffer.allocateDirect(INST_CAP * SceneData.INST_FLOATS * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final Map<String, float[]> propBounds = new HashMap<>();
     private volatile android.graphics.Bitmap[] itemIcons = new android.graphics.Bitmap[GameWorld.ItemType.values().length];
 
@@ -127,6 +137,10 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         cloudTex = ProcTextures.clouds();
         ringFor = null;
         renderItemIcons();
+        gl3 = SceneData.gles3();
+        if (gl3) buildInstProgram();
+        scene = null;      // GL context (re)created: scenery is reloaded on the next frame
+        sceneFor = null;
         bunFor = null; // GL context (re)created: rebuild bunting buffers
         fx.clear();
         lastNano = System.nanoTime();
@@ -269,6 +283,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
 
         // 1-2. Camera setup (the sky needs the view matrix, so it is drawn right after)
         if (ringFor != world.track) buildRing(world.track);
+        ensureScene();
         float aspect = vw / (float) vh;
         GameWorld.Kart focus = world.getPlayerKart(playerSlot);
         if (world.state == GameWorld.State.TITLE && showcaseRacer >= 0) {
@@ -342,7 +357,14 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glDisable(GLES20.GL_CULL_FACE);
         if (world.track.envICount > 0) {
             GLES20.glUniform1f(uSpec, 0.05f);
-            drawStaticTex(world.track.envVbo, world.track.envIbo, world.track.envICount, matModel, groundTex);
+            if (scene != null) {
+                // Web terrain replaces the ground grid: keep only the sea / lava / cloud plane (first quad), at the web's water level
+                if (!world.track.noGround) Matrix.translateM(matModel, 0, 0f, "volcano".equals(world.track.id) ? 1.5f : 1.2f, 0f);
+                drawStaticTex(world.track.envVbo, world.track.envIbo, Math.min(6, world.track.envICount), matModel, groundTex);
+                Matrix.setIdentityM(matModel, 0);
+            } else {
+                drawStaticTex(world.track.envVbo, world.track.envIbo, world.track.envICount, matModel, groundTex);
+            }
         }
         if (ringICount > 0) {
             // Distant islands / mountains: lighter fog so they stay visible as a skyline
@@ -351,8 +373,10 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             drawStaticTex(ringVbo, ringIbo, ringICount, matModel, groundTex);
             GLES20.glUniform1f(uFogDensity, "sky".equals(world.track.id) ? 0.0018f : 0.0024f);
         }
-        GLES20.glUniform1f(uSpec, 0.22f);
-        drawStaticTex(world.track.roadVbo, world.track.roadIbo, world.track.roadICount, matModel, roadTex);
+        if (scene == null) {
+            GLES20.glUniform1f(uSpec, 0.22f);
+            drawStaticTex(world.track.roadVbo, world.track.roadIbo, world.track.roadICount, matModel, roadTex);
+        }
         if (world.track.padICount > 0) {
             GLES20.glUniform1f(uSpec, 0.4f);
             GLES20.glUniform3f(uEmissive, 0.15f, 0.25f, 0.35f);
@@ -366,9 +390,13 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUseProgram(prog3d);
         GLES20.glUniform1f(uSpec, 0.15f);
 
-        // 5. Draw Track Scenery Props (distance culled)
+        // 5. Track scenery: the web version's full scene when available, else the old native props
+        if (scene != null) {
+            drawScene(cx, cy, cz);
+            GLES20.glUseProgram(prog3d);
+        }
         float maxDist2 = 240f * 240f;
-        for (GameWorld.SceneryProp sp : world.props) {
+        for (GameWorld.SceneryProp sp : (scene != null ? java.util.Collections.<GameWorld.SceneryProp>emptyList() : world.props)) {
             float dx = sp.x - cx, dz = sp.z - cz;
             if (dx * dx + dz * dz > maxDist2) continue;
             MeshData md = propMeshes.get(sp.model);
@@ -435,8 +463,10 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         glowCount = 0;
         glowBuf.clear();
         GLES20.glUniform1f(uSpec, 0.3f);
-        drawStartLights();
-        drawBunting();
+        if (scene == null) {
+            drawStartLights();
+            drawBunting();
+        }
         for (GameWorld.ItemBoxObj b : world.boxes) {
             if (b.respawnT > 0f) continue;
             float dx = b.x - cx, dz = b.z - cz;
@@ -781,6 +811,184 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         }
 
         fx.update(dt);
+    }
+
+    // ================= v2.4 web scenery =================
+
+    private void ensureScene() {
+        if (sceneFor == world.track) return;
+        sceneFor = world.track;
+        if (scene != null) {
+            scene.release();
+            scene = null;
+        }
+        if (!gl3) return;
+        try {
+            scene = SceneData.load(assets, "scenes/" + world.track.id + ".ttscene");
+        } catch (Throwable e) {
+            android.util.Log.w("TurboTails", "no web scenery for " + world.track.id + ": " + e);
+            scene = null;
+        }
+    }
+
+    private void buildInstProgram() {
+        String vs =
+                "uniform mat4 uVP;\n" +
+                "uniform vec3 uCamPos;\n" +
+                "attribute vec3 aPos;\n" +
+                "attribute vec3 aNormal;\n" +
+                "attribute vec2 aUV;\n" +
+                "attribute vec3 aColor;\n" +
+                "attribute vec4 aI0;\n" +
+                "attribute vec4 aI1;\n" +
+                "attribute vec4 aI2;\n" +
+                "attribute vec4 aIC;\n" +
+                "varying vec3 vNormal;\n" +
+                "varying vec2 vUV;\n" +
+                "varying vec3 vColor;\n" +
+                "varying float vDist;\n" +
+                "varying vec3 vView;\n" +
+                "void main() {\n" +
+                "  vec4 p = vec4(aPos, 1.0);\n" +
+                "  vec3 wp = vec3(dot(aI0, p), dot(aI1, p), dot(aI2, p));\n" +
+                "  vec4 n = vec4(aNormal, 0.0);\n" +
+                "  vNormal = vec3(dot(aI0, n), dot(aI1, n), dot(aI2, n));\n" +
+                "  vUV = aUV;\n" +
+                "  vColor = aColor * aIC.rgb;\n" +
+                "  vView = uCamPos - wp;\n" +
+                "  vDist = length(vView);\n" +
+                "  gl_Position = uVP * vec4(wp, 1.0);\n" +
+                "}\n";
+        String fs =
+                "precision mediump float;\n" +
+                "uniform vec3 uSunDir;\n" +
+                "uniform vec3 uFogColor;\n" +
+                "uniform float uFogDensity;\n" +
+                "uniform vec3 uEmissive;\n" +
+                "uniform float uHasTex;\n" +
+                "uniform sampler2D uTex;\n" +
+                "uniform float uSpec;\n" +
+                "uniform float uExposure;\n" +
+                "uniform float uUnlit;\n" +
+                "uniform float uAlpha;\n" +
+                "varying vec3 vNormal;\n" +
+                "varying vec2 vUV;\n" +
+                "varying vec3 vColor;\n" +
+                "varying float vDist;\n" +
+                "varying vec3 vView;\n" +
+                "vec3 aces(vec3 x) {\n" +
+                "  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n" +
+                "}\n" +
+                "void main() {\n" +
+                "  vec3 albedo = vColor;\n" +
+                "  float a = uAlpha;\n" +
+                "  if (uHasTex > 0.5) {\n" +
+                "    vec4 t = texture2D(uTex, vUV);\n" +
+                "    albedo *= t.rgb;\n" +
+                "    a *= t.a;\n" +
+                "  }\n" +
+                "  if (a < 0.03) discard;\n" +
+                "  vec3 n = normalize(vNormal);\n" +
+                "  if (!gl_FrontFacing) n = -n;\n" +
+                "  vec3 L = normalize(uSunDir);\n" +
+                "  vec3 V = normalize(vView);\n" +
+                "  float sun = max(dot(n, L), 0.0);\n" +
+                "  float hemi = n.y * 0.3 + 0.7;\n" +
+                "  vec3 lit = albedo * (vec3(0.46, 0.50, 0.58) * hemi + vec3(0.88, 0.83, 0.74) * sun);\n" +
+                "  vec3 H = normalize(L + V);\n" +
+                "  float spec = pow(max(dot(n, H), 0.0), 40.0) * uSpec * sun;\n" +
+                "  float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0) * uSpec * 0.5;\n" +
+                "  lit += vec3(spec) + vec3(0.75, 0.85, 1.0) * rim + uEmissive;\n" +
+                "  vec3 col = mix(aces(lit * uExposure), albedo + uEmissive, uUnlit);\n" +
+                "  float fogF = 1.0 - exp(-pow(vDist * uFogDensity, 2.0));\n" +
+                "  col = mix(col, uFogColor, clamp(fogF, 0.0, 1.0));\n" +
+                "  gl_FragColor = vec4(col, a);\n" +
+                "}\n";
+        int v = compileShader(GLES20.GL_VERTEX_SHADER, vs);
+        int f = compileShader(GLES20.GL_FRAGMENT_SHADER, fs);
+        progInst = GLES20.glCreateProgram();
+        GLES20.glAttachShader(progInst, v);
+        GLES20.glAttachShader(progInst, f);
+        String[] names = {"aPos", "aNormal", "aUV", "aColor", "aI0", "aI1", "aI2", "aIC"};
+        for (int i = 0; i < names.length; i++) GLES20.glBindAttribLocation(progInst, i, names[i]);
+        GLES20.glLinkProgram(progInst);
+        uiVP = GLES20.glGetUniformLocation(progInst, "uVP");
+        uiCamPos = GLES20.glGetUniformLocation(progInst, "uCamPos");
+        uiSunDir = GLES20.glGetUniformLocation(progInst, "uSunDir");
+        uiFogColor = GLES20.glGetUniformLocation(progInst, "uFogColor");
+        uiFogDensity = GLES20.glGetUniformLocation(progInst, "uFogDensity");
+        uiEmissive = GLES20.glGetUniformLocation(progInst, "uEmissive");
+        uiHasTex = GLES20.glGetUniformLocation(progInst, "uHasTex");
+        uiTex = GLES20.glGetUniformLocation(progInst, "uTex");
+        uiSpec = GLES20.glGetUniformLocation(progInst, "uSpec");
+        uiExposure = GLES20.glGetUniformLocation(progInst, "uExposure");
+        uiUnlit = GLES20.glGetUniformLocation(progInst, "uUnlit");
+        uiAlpha = GLES20.glGetUniformLocation(progInst, "uAlpha");
+        int[] id = new int[1];
+        GLES20.glGenBuffers(1, id, 0);
+        instVbo = id[0];
+    }
+
+    /** Culls and draws the web scenery with instancing (one draw call per visible geometry/material group). */
+    private void drawScene(float cx, float cy, float cz) {
+        int n = scene.cull(matVP, cx, cy, cz, world.twoPlayer ? 0.8f : 1f, instBuf);
+        if (n <= 0) return;
+        GLES20.glUseProgram(progInst);
+        GLES20.glUniformMatrix4fv(uiVP, 1, false, matVP, 0);
+        GLES20.glUniform3f(uiCamPos, cx, cy, cz);
+        GLES20.glUniform3f(uiSunDir, 0.45f, 0.78f, 0.42f);
+        GLES20.glUniform3fv(uiFogColor, 1, world.track.fog, 0);
+        GLES20.glUniform1f(uiFogDensity, "sky".equals(world.track.id) ? 0.0018f : 0.0024f);
+        GLES20.glUniform1f(uiExposure, 0.92f);
+        GLES20.glUniform1i(uiTex, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, instVbo);
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, n * SceneData.INST_FLOATS * 4, instBuf, GLES20.GL_STREAM_DRAW);
+        for (int a = 0; a < 8; a++) GLES20.glEnableVertexAttribArray(a);
+        for (int a = 4; a < 8; a++) android.opengl.GLES30.glVertexAttribDivisor(a, 1);
+        GLES20.glDisable(GLES20.GL_CULL_FACE); // instance matrices may mirror (negative scale)
+        boolean blend = false;
+        int stride = SceneData.INST_FLOATS * 4;
+        for (SceneData.Group g : scene.groups) {
+            if (g.visCount == 0) continue;
+            if ((g.flags & SceneData.F_TRANSP) != 0 && !blend) {
+                blend = true;
+                GLES20.glEnable(GLES20.GL_BLEND);
+                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                GLES20.glDepthMask(false);
+            }
+            if (g.tex != 0) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g.tex);
+                GLES20.glUniform1f(uiHasTex, 1f);
+            } else {
+                GLES20.glUniform1f(uiHasTex, 0f);
+            }
+            GLES20.glUniform3f(uiEmissive, g.er, g.eg, g.eb);
+            GLES20.glUniform1f(uiSpec, g.spec);
+            GLES20.glUniform1f(uiUnlit, (g.flags & SceneData.F_UNLIT) != 0 ? 1f : 0f);
+            GLES20.glUniform1f(uiAlpha, g.opacity);
+
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, instVbo);
+            int base = g.visStart * stride;
+            for (int r = 0; r < 4; r++) GLES20.glVertexAttribPointer(4 + r, 4, GLES20.GL_FLOAT, false, stride, base + r * 16);
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, g.vbo);
+            GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, 44, 0);
+            GLES20.glVertexAttribPointer(1, 3, GLES20.GL_FLOAT, false, 44, 12);
+            GLES20.glVertexAttribPointer(2, 2, GLES20.GL_FLOAT, false, 44, 24);
+            GLES20.glVertexAttribPointer(3, 3, GLES20.GL_FLOAT, false, 44, 32);
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, g.ibo);
+            android.opengl.GLES30.glDrawElementsInstanced(GLES20.GL_TRIANGLES, g.iCount,
+                    g.idx32 ? GLES20.GL_UNSIGNED_INT : GLES20.GL_UNSIGNED_SHORT, 0, g.visCount);
+        }
+        if (blend) {
+            GLES20.glDisable(GLES20.GL_BLEND);
+            GLES20.glDepthMask(true);
+        }
+        for (int a = 4; a < 8; a++) android.opengl.GLES30.glVertexAttribDivisor(a, 0);
+        for (int a = 0; a < 8; a++) GLES20.glDisableVertexAttribArray(a);
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0);
+        GLES20.glEnable(GLES20.GL_CULL_FACE);
     }
 
     // ================= v2.3 sky, skyline, item icons =================
