@@ -58,6 +58,26 @@ public class GameRenderer implements GLSurfaceView.Renderer {
     private final float[] camZ = new float[2];
     private final boolean[] camInit = new boolean[2];
 
+    // ---- v2.2 visuals (ideas from the web version): painted textures, lighting, particles, shadows ----
+    private int roadTex, groundTex, dotTex;
+    private int uSpec, uExposure;
+    private int progFx, fxPos, fxCol, fxSize, fxUV, uFxVP, uFxScale, uFxTex, uFxPoint;
+    private float fxScale = 1f;
+    private final FxSystem fx = new FxSystem();
+    /** Blob shadows (6 karts x 6 vertices) in FxSystem's vertex layout. */
+    private final FloatBuffer quadBuf = ByteBuffer.allocateDirect(6 * 6 * FxSystem.STRIDE * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer();
+    /** Additive glow sprites: start lights, item boxes. */
+    private final FloatBuffer glowBuf = ByteBuffer.allocateDirect(96 * FxSystem.STRIDE * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer();
+    private int glowCount = 0;
+    private int bunVbo, bunIbo, bunICount;
+    private TrackData bunFor = null;
+    private final java.util.IdentityHashMap<GameWorld.Kart, boolean[]> kartPrev = new java.util.IdentityHashMap<>();
+    private final java.util.IdentityHashMap<GameWorld.ActiveRocket, float[]> rocketPrev = new java.util.IdentityHashMap<>();
+    private boolean[] coinPrev = new boolean[0];
+    private boolean[] boxPrev = new boolean[0];
+
     /** Racer shown on the title-screen turntable (set by the HUD from the focused racer row), -1 = none. */
     private volatile int showcaseRacer = -1;
 
@@ -81,6 +101,11 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         buildSkyQuad();
         buildItemBoxCube();
         loadAllAssetsToGpu();
+        roadTex = ProcTextures.road();
+        groundTex = ProcTextures.ground();
+        dotTex = ProcTextures.softDot();
+        bunFor = null; // GL context (re)created: rebuild bunting buffers
+        fx.clear();
         lastNano = System.nanoTime();
     }
 
@@ -110,6 +135,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
 
             // Ensure active track GPU buffers are built
             world.track.buildGpuGeometry();
+            updateEffects(dt);
 
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
             GLES20.glViewport(0, 0, width, height);
@@ -180,7 +206,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         Matrix.setIdentityM(matModel, 0);
         Matrix.translateM(matModel, 0, 0f, -0.16f, 0f);
         Matrix.rotateM(matModel, 0, (world.worldTime * 30f) % 360f, 0f, 1f, 0f);
-        Matrix.scaleM(matModel, 0, 2.7f, 0.12f, 2.7f);
+        Matrix.scaleM(matModel, 0, 1.75f, 0.12f, 1.75f);
         GLES20.glUniform3f(uEmissive, 0.05f, 0.05f, 0.08f);
         drawStaticBuffers(boxVbo, boxIbo, boxICount, matModel);
         GLES20.glUniform3f(uEmissive, 0f, 0f, 0f);
@@ -300,20 +326,30 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniform1f(uFogDensity, "sky".equals(world.track.id) ? 0.0018f : 0.0024f);
         GLES20.glUniform4f(uBaseColor, 1f, 1f, 1f, 1f);
         GLES20.glUniform3f(uEmissive, 0f, 0f, 0f);
+        GLES20.glUniform1f(uExposure, 0.92f);
+        fxScale = vh * matProj[5] * 0.5f;
 
         // 4. Draw Environment + Road + Pads (identity model matrix)
         Matrix.setIdentityM(matModel, 0);
         GLES20.glDisable(GLES20.GL_CULL_FACE);
         if (world.track.envICount > 0) {
-            drawStaticBuffers(world.track.envVbo, world.track.envIbo, world.track.envICount, matModel);
+            GLES20.glUniform1f(uSpec, 0.05f);
+            drawStaticTex(world.track.envVbo, world.track.envIbo, world.track.envICount, matModel, groundTex);
         }
-        drawStaticBuffers(world.track.roadVbo, world.track.roadIbo, world.track.roadICount, matModel);
+        GLES20.glUniform1f(uSpec, 0.22f);
+        drawStaticTex(world.track.roadVbo, world.track.roadIbo, world.track.roadICount, matModel, roadTex);
         if (world.track.padICount > 0) {
+            GLES20.glUniform1f(uSpec, 0.4f);
             GLES20.glUniform3f(uEmissive, 0.15f, 0.25f, 0.35f);
             drawStaticBuffers(world.track.padVbo, world.track.padIbo, world.track.padICount, matModel);
             GLES20.glUniform3f(uEmissive, 0f, 0f, 0f);
         }
         GLES20.glEnable(GLES20.GL_CULL_FACE);
+
+        // 4b. Soft blob shadows under karts (drawn on the road, before the karts themselves)
+        drawBlobShadows();
+        GLES20.glUseProgram(prog3d);
+        GLES20.glUniform1f(uSpec, 0.15f);
 
         // 5. Draw Track Scenery Props (distance culled)
         float maxDist2 = 240f * 240f;
@@ -331,6 +367,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
 
         // 6. Draw Coins
         MeshData coinMesh = propMeshes.get("coin");
+        GLES20.glUniform1f(uSpec, 0.9f);
         if (coinMesh != null) {
             float spinDeg = (world.worldTime * 190f) % 360f;
             for (GameWorld.CoinObj c : world.coins) {
@@ -373,9 +410,361 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         }
 
         // 9. Draw Karts (with steering wheels, spinning tires, banking, trick flip, wagging tail!)
+        GLES20.glUniform1f(uSpec, 0.55f);
         for (GameWorld.Kart k : world.karts) {
             drawKart(k);
         }
+
+        // 10. Start lights, bunting, then glows and particles (transparent, last)
+        glowCount = 0;
+        glowBuf.clear();
+        GLES20.glUniform1f(uSpec, 0.3f);
+        drawStartLights();
+        drawBunting();
+        for (GameWorld.ItemBoxObj b : world.boxes) {
+            if (b.respawnT > 0f) continue;
+            float dx = b.x - cx, dz = b.z - cz;
+            if (dx * dx + dz * dz > 140f * 140f) continue;
+            addGlow(b.x, b.y, b.z, 3.6f, 1f, 0.9f, 0.55f, 0.32f);
+        }
+        drawFx(glowBuf, glowCount, GLES20.GL_POINTS, true, true);
+        drawFx(fx.buf, fx.fill(false), GLES20.GL_POINTS, false, true);
+        drawFx(fx.buf, fx.fill(true), GLES20.GL_POINTS, true, true);
+    }
+
+    // ================= v2.2 visuals =================
+
+    private void drawStaticTex(int vbo, int ibo, int iCount, float[] modelM, int tex) {
+        Matrix.multiplyMM(matMVP, 0, matVP, 0, modelM, 0);
+        GLES20.glUniformMatrix4fv(uMVP, 1, false, matMVP, 0);
+        GLES20.glUniformMatrix4fv(uModel, 1, false, modelM, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+        GLES20.glUniform1i(uTex, 0);
+        GLES20.glUniform1f(uHasTex, 1f);
+        GLES20.glUniform4f(uBaseColor, 1f, 1f, 1f, 1f);
+
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo);
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, ibo);
+        bindVertexAttribs();
+        GLES20.glDrawElements(GLES20.GL_TRIANGLES, iCount, GLES20.GL_UNSIGNED_SHORT, 0);
+        unbindVertexAttribs();
+    }
+
+    /** Item-box cube used as a tinted block (start-light housing and lamps). */
+    private void drawTintedBox(float[] modelM, float r, float g, float b, float er, float eg, float eb) {
+        Matrix.multiplyMM(matMVP, 0, matVP, 0, modelM, 0);
+        GLES20.glUniformMatrix4fv(uMVP, 1, false, matMVP, 0);
+        GLES20.glUniformMatrix4fv(uModel, 1, false, modelM, 0);
+        GLES20.glUniform1f(uHasTex, 0f);
+        GLES20.glUniform4f(uBaseColor, r, g, b, 1f);
+        GLES20.glUniform3f(uEmissive, er, eg, eb);
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, boxVbo);
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, boxIbo);
+        bindVertexAttribs();
+        GLES20.glDrawElements(GLES20.GL_TRIANGLES, boxICount, GLES20.GL_UNSIGNED_SHORT, 0);
+        unbindVertexAttribs();
+        GLES20.glUniform4f(uBaseColor, 1f, 1f, 1f, 1f);
+        GLES20.glUniform3f(uEmissive, 0f, 0f, 0f);
+    }
+
+    private void addGlow(float x, float y, float z, float size, float r, float g, float b, float a) {
+        if (glowCount >= 96) return;
+        glowBuf.put(x).put(y).put(z).put(r).put(g).put(b).put(a).put(size).put(0f).put(0f);
+        glowCount++;
+    }
+
+    /** Draws FxSystem-layout vertices (points or textured triangles) with the soft dot texture. */
+    private void drawFx(FloatBuffer fb, int verts, int mode, boolean additive, boolean points) {
+        if (verts <= 0) return;
+        GLES20.glUseProgram(progFx);
+        GLES20.glUniformMatrix4fv(uFxVP, 1, false, matVP, 0);
+        GLES20.glUniform1f(uFxScale, fxScale);
+        GLES20.glUniform1f(uFxPoint, points ? 1f : 0f);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, dotTex);
+        GLES20.glUniform1i(uFxTex, 0);
+        GLES20.glEnable(GLES20.GL_BLEND);
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, additive ? GLES20.GL_ONE : GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        GLES20.glDepthMask(false);
+        GLES20.glDisable(GLES20.GL_CULL_FACE);
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+
+        int stride = FxSystem.STRIDE * 4;
+        fb.position(0);
+        GLES20.glVertexAttribPointer(fxPos, 3, GLES20.GL_FLOAT, false, stride, fb);
+        fb.position(3);
+        GLES20.glVertexAttribPointer(fxCol, 4, GLES20.GL_FLOAT, false, stride, fb);
+        fb.position(7);
+        GLES20.glVertexAttribPointer(fxSize, 1, GLES20.GL_FLOAT, false, stride, fb);
+        fb.position(8);
+        GLES20.glVertexAttribPointer(fxUV, 2, GLES20.GL_FLOAT, false, stride, fb);
+        fb.position(0);
+        GLES20.glEnableVertexAttribArray(fxPos);
+        GLES20.glEnableVertexAttribArray(fxCol);
+        GLES20.glEnableVertexAttribArray(fxSize);
+        GLES20.glEnableVertexAttribArray(fxUV);
+        GLES20.glDrawArrays(mode, 0, verts);
+        GLES20.glDisableVertexAttribArray(fxPos);
+        GLES20.glDisableVertexAttribArray(fxCol);
+        GLES20.glDisableVertexAttribArray(fxSize);
+        GLES20.glDisableVertexAttribArray(fxUV);
+
+        GLES20.glEnable(GLES20.GL_CULL_FACE);
+        GLES20.glDepthMask(true);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        GLES20.glUseProgram(prog3d);
+    }
+
+    private void drawBlobShadows() {
+        quadBuf.clear();
+        int n = 0;
+        TrackData t = world.track;
+        for (GameWorld.Kart k : world.karts) {
+            if (n >= 36) break;
+            float s = k.shrinkT > 0f ? 0.6f : 1f;
+            float groundY = (k.trackIdx >= 0 && k.trackIdx < t.N) ? t.py[k.trackIdx] + 0.08f : k.y + 0.06f;
+            float lift = Math.max(0f, k.y - groundY);
+            float alpha = 0.55f * Math.max(0.15f, 1f - lift / 6f);
+            float hw = 1.3f * s, hl = 1.8f * s;
+            float sh = (float) Math.sin(k.heading), ch = (float) Math.cos(k.heading);
+            float[][] c = {{-hw, -hl, 0f, 0f}, {hw, -hl, 1f, 0f}, {hw, hl, 1f, 1f}, {-hw, hl, 0f, 1f}};
+            int[] order = {0, 1, 2, 0, 2, 3};
+            for (int o : order) {
+                float lx = c[o][0], lz = c[o][1];
+                quadBuf.put(k.x + ch * lx + sh * lz).put(groundY).put(k.z - sh * lx + ch * lz);
+                quadBuf.put(0f).put(0f).put(0f).put(alpha).put(0f).put(c[o][2]).put(c[o][3]);
+                n++;
+            }
+        }
+        GLES20.glEnable(GLES20.GL_POLYGON_OFFSET_FILL);
+        GLES20.glPolygonOffset(-1f, -2f);
+        drawFx(quadBuf, n, GLES20.GL_TRIANGLES, false, false);
+        GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL);
+    }
+
+    /** Three-lamp start light above the grid: red one by one with the countdown, then all green. */
+    private void drawStartLights() {
+        boolean intro = world.state == GameWorld.State.INTRO;
+        if (!intro && !(world.state == GameWorld.State.RACE && world.stateTime < 1.6f)) return;
+        TrackData t = world.track;
+        if (t.N < 4) return;
+        int i0 = 2;
+        float bx = t.px[i0], by = t.py[i0] + 7.2f, bz = t.pz[i0];
+        float headDeg = (float) Math.toDegrees(Math.atan2(t.tx[i0], t.tz[i0]));
+        float rx = -t.tz[i0], rz = t.tx[i0];
+
+        Matrix.setIdentityM(matModel, 0);
+        Matrix.translateM(matModel, 0, bx, by, bz);
+        Matrix.rotateM(matModel, 0, headDeg, 0f, 1f, 0f);
+        Matrix.scaleM(matModel, 0, 2.6f, 0.7f, 0.35f);
+        drawTintedBox(matModel, 0.08f, 0.08f, 0.1f, 0f, 0f, 0f);
+
+        int cnt = world.lastCountdown;
+        boolean green = !intro || cnt <= 0;
+        int lit = green ? 3 : Math.max(0, Math.min(3, 4 - cnt));
+        for (int l = 0; l < 3; l++) {
+            float off = (l - 1) * 1.6f;
+            float lx = bx + rx * off - t.tx[i0] * 0.45f;
+            float lz = bz + rz * off - t.tz[i0] * 0.45f;
+            Matrix.setIdentityM(matModel, 0);
+            Matrix.translateM(matModel, 0, lx, by, lz);
+            Matrix.rotateM(matModel, 0, headDeg, 0f, 1f, 0f);
+            Matrix.scaleM(matModel, 0, 0.5f, 0.5f, 0.2f);
+            boolean on = l < lit;
+            if (!on) {
+                drawTintedBox(matModel, 0.18f, 0.18f, 0.2f, 0f, 0f, 0f);
+            } else if (green) {
+                drawTintedBox(matModel, 0.2f, 1f, 0.3f, 0.3f, 1.4f, 0.4f);
+                addGlow(lx, by, lz, 3.4f, 0.3f, 1f, 0.4f, 0.75f);
+            } else {
+                drawTintedBox(matModel, 1f, 0.15f, 0.1f, 1.4f, 0.2f, 0.1f);
+                addGlow(lx, by, lz, 3.4f, 1f, 0.25f, 0.15f, 0.75f);
+            }
+        }
+    }
+
+    /** Strings of coloured pennants across the track around the start / finish line. */
+    private void drawBunting() {
+        TrackData t = world.track;
+        if (bunFor != t) buildBunting(t);
+        if (bunICount <= 0) return;
+        Matrix.setIdentityM(matModel, 0);
+        GLES20.glDisable(GLES20.GL_CULL_FACE);
+        GLES20.glUniform3f(uEmissive, 0.22f, 0.22f, 0.22f);
+        drawStaticBuffers(bunVbo, bunIbo, bunICount, matModel);
+        GLES20.glUniform3f(uEmissive, 0f, 0f, 0f);
+        GLES20.glEnable(GLES20.GL_CULL_FACE);
+    }
+
+    private void buildBunting(TrackData t) {
+        if (bunVbo != 0) GLES20.glDeleteBuffers(2, new int[]{bunVbo, bunIbo}, 0);
+        bunVbo = bunIbo = 0;
+        bunICount = 0;
+        bunFor = t;
+        if (t.N < 20) return;
+        float[][] pal = {{1f, 0.25f, 0.3f}, {1f, 0.82f, 0.2f}, {0.2f, 0.8f, 0.45f}, {0.25f, 0.55f, 1f}, {0.95f, 0.45f, 0.95f}};
+        java.util.List<Float> v = new java.util.ArrayList<>();
+        java.util.List<Short> idx = new java.util.ArrayList<>();
+        int flags = 12;
+        for (int k = -54; k <= 72; k += 9) {
+            int i = TrackData.wrapIdx(k, t.N);
+            if (t.inGap(i)) continue;
+            float half = t.wall[i] + 1.6f;
+            float rx = -t.tz[i], rz = t.tx[i];
+            float lx = t.px[i] - rx * half, lz = t.pz[i] - rz * half;
+            float span = half * 2f;
+            float top = t.py[i] + 6.6f;
+            for (int f = 0; f < flags; f++) {
+                float s0 = f / (float) flags, s1 = (f + 0.8f) / flags, sm = (s0 + s1) * 0.5f;
+                float y0 = top - 4f * 1.1f * s0 * (1f - s0);
+                float y1 = top - 4f * 1.1f * s1 * (1f - s1);
+                float ym = top - 4f * 1.1f * sm * (1f - sm) - 0.95f;
+                float[] col = pal[(f + Math.abs(k)) % pal.length];
+                int base = v.size() / 11;
+                float[][] pts = {
+                        {lx + rx * span * s0, y0, lz + rz * span * s0},
+                        {lx + rx * span * s1, y1, lz + rz * span * s1},
+                        {lx + rx * span * sm, ym, lz + rz * span * sm}};
+                for (float[] p : pts) {
+                    v.add(p[0]); v.add(p[1]); v.add(p[2]);
+                    v.add(-t.tx[i]); v.add(0.3f); v.add(-t.tz[i]);
+                    v.add(0f); v.add(0f);
+                    v.add(col[0]); v.add(col[1]); v.add(col[2]);
+                }
+                idx.add((short) base); idx.add((short) (base + 1)); idx.add((short) (base + 2));
+            }
+        }
+        if (idx.isEmpty()) return;
+        float[] va = new float[v.size()];
+        for (int i = 0; i < va.length; i++) va[i] = v.get(i);
+        short[] ia = new short[idx.size()];
+        for (int i = 0; i < ia.length; i++) ia[i] = idx.get(i);
+        FloatBuffer fb = ByteBuffer.allocateDirect(va.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        fb.put(va).position(0);
+        ShortBuffer sb = ByteBuffer.allocateDirect(ia.length * 2).order(ByteOrder.nativeOrder()).asShortBuffer();
+        sb.put(ia).position(0);
+        int[] ids = new int[2];
+        GLES20.glGenBuffers(2, ids, 0);
+        bunVbo = ids[0];
+        bunIbo = ids[1];
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, bunVbo);
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, va.length * 4, fb, GLES20.GL_STATIC_DRAW);
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, bunIbo);
+        GLES20.glBufferData(GLES20.GL_ELEMENT_ARRAY_BUFFER, ia.length * 2, sb, GLES20.GL_STATIC_DRAW);
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0);
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0);
+        bunICount = ia.length;
+    }
+
+    private int chance(float expected) {
+        int n = (int) expected;
+        if (fx.rng.nextFloat() < expected - n) n++;
+        return n;
+    }
+
+    /** Spawns particles from what happened in the world this frame, then moves them. GL thread, world locked. */
+    private void updateEffects(float dt) {
+        if (world.state == GameWorld.State.PAUSED) return;
+        if (!world.karts.isEmpty() && !kartPrev.isEmpty() && !kartPrev.containsKey(world.karts.get(0))) {
+            kartPrev.clear(); // new race / title demo: new kart objects
+        }
+        for (GameWorld.Kart k : world.karts) {
+            float sh = (float) Math.sin(k.heading), ch = (float) Math.cos(k.heading);
+            float bx = -sh, bz = -ch;          // backwards
+            float rxv = ch, rzv = -sh;         // right
+            float rearX = k.x + bx * 1.15f, rearZ = k.z + bz * 1.15f;
+
+            if (k.drifting && k.onGround) {
+                // Mini-turbo tiers like the web version: white -> blue (0.55 s) -> orange (1.3 s)
+                float cr, cg, cb;
+                if (k.driftTime > 1.3f) { cr = 1f; cg = 0.5f; cb = 0.1f; }
+                else if (k.driftTime > 0.55f) { cr = 0.3f; cg = 0.7f; cb = 1f; }
+                else { cr = 1f; cg = 0.95f; cb = 0.75f; }
+                for (int side = -1; side <= 1; side += 2) {
+                    int n = chance(dt * 30f);
+                    if (n > 0) fx.sparks(rearX + rxv * side * 0.85f, k.y + 0.15f, rearZ + rzv * side * 0.85f, n, 3.5f, cr, cg, cb, 0.32f);
+                }
+                if (fx.rng.nextFloat() < dt * 9f) fx.smoke(rearX, k.y + 0.2f, rearZ, 1, 0.85f, 0.85f, 0.88f, 0.3f, 0.5f, 1.6f, 0.7f);
+            }
+            if (k.boost > 0f) {
+                float pow = Math.min(1f, Math.max(0f, (k.boostPow - 1f) * 2.5f));
+                for (int side = -1; side <= 1; side += 2) {
+                    int n = chance(dt * 45f);
+                    for (int q = 0; q < n; q++) fx.flame(rearX + rxv * side * 0.35f, k.y + 0.55f, rearZ + rzv * side * 0.35f, bx, bz, pow);
+                }
+                if (fx.rng.nextFloat() < dt * 8f) fx.smoke(rearX, k.y + 0.6f, rearZ, 1, 0.5f, 0.5f, 0.55f, 0.35f, 0.4f, 1.4f, 0.6f);
+            }
+            if (k.starT > 0f && fx.rng.nextFloat() < dt * 30f) {
+                float hue = (world.worldTime * 2f + k.slot) % 1f;
+                fx.sparkle(k.x, k.y + 1f, k.z, 1, 1.5f,
+                        0.6f + 0.4f * (float) Math.sin(hue * 6.28f), 0.6f + 0.4f * (float) Math.sin(hue * 6.28f + 2.1f),
+                        0.6f + 0.4f * (float) Math.sin(hue * 6.28f + 4.2f));
+            }
+
+            boolean spin = k.spinT > 0f, shrink = k.shrinkT > 0f, fin = k.finished;
+            boolean[] p = kartPrev.get(k);
+            if (p == null) {
+                kartPrev.put(k, new boolean[]{spin, shrink, fin});
+                continue;
+            }
+            if (spin && !p[0]) {
+                fx.sparks(k.x, k.y + 0.8f, k.z, 22, 6f, 1f, 0.85f, 0.3f, 0.5f);
+                fx.smoke(k.x, k.y + 0.5f, k.z, 6, 0.6f, 0.6f, 0.65f, 0.5f, 0.8f, 2.4f, 0.9f);
+            }
+            if (shrink && !p[1]) fx.sparks(k.x, k.y + 1f, k.z, 26, 7f, 0.55f, 0.8f, 1f, 0.6f);
+            if (fin && !p[2] && k.isHuman()) fx.confetti(k.x, k.y + 2f, k.z, 120);
+            p[0] = spin; p[1] = shrink; p[2] = fin;
+        }
+
+        int nc = world.coins.size();
+        if (coinPrev.length != nc) {
+            coinPrev = new boolean[nc];
+            for (int i = 0; i < nc; i++) coinPrev[i] = world.coins.get(i).respawnT > 0f;
+        }
+        for (int i = 0; i < nc; i++) {
+            GameWorld.CoinObj c = world.coins.get(i);
+            boolean taken = c.respawnT > 0f;
+            if (taken && !coinPrev[i]) fx.sparkle(c.x, c.y + 0.4f, c.z, 10, 0.8f, 1f, 0.85f, 0.25f);
+            coinPrev[i] = taken;
+        }
+        int nb = world.boxes.size();
+        if (boxPrev.length != nb) {
+            boxPrev = new boolean[nb];
+            for (int i = 0; i < nb; i++) boxPrev[i] = world.boxes.get(i).respawnT > 0f;
+        }
+        for (int i = 0; i < nb; i++) {
+            GameWorld.ItemBoxObj b = world.boxes.get(i);
+            boolean taken = b.respawnT > 0f;
+            if (taken && !boxPrev[i]) {
+                fx.sparks(b.x, b.y, b.z, 10, 5f, 1f, 0.85f, 0.3f, 0.6f);
+                fx.sparks(b.x, b.y, b.z, 10, 5f, 0.4f, 0.8f, 1f, 0.6f);
+            }
+            boxPrev[i] = taken;
+        }
+
+        // Rockets: flame trail while flying, explosion where they vanish
+        java.util.Set<GameWorld.ActiveRocket> alive = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (GameWorld.ActiveRocket r : world.rockets) {
+            alive.add(r);
+            float[] last = rocketPrev.get(r);
+            if (last == null) rocketPrev.put(r, new float[]{r.x, r.y, r.z});
+            else { last[0] = r.x; last[1] = r.y; last[2] = r.z; }
+            float bxr = -(float) Math.sin(r.heading), bzr = -(float) Math.cos(r.heading);
+            for (int q = chance(dt * 40f); q > 0; q--) fx.flame(r.x + bxr * 0.8f, r.y, r.z + bzr * 0.8f, bxr, bzr, 0.4f);
+            if (fx.rng.nextFloat() < dt * 25f) fx.smoke(r.x + bxr, r.y, r.z + bzr, 1, 0.7f, 0.7f, 0.72f, 0.4f, 0.4f, 1.3f, 0.6f);
+        }
+        java.util.Iterator<java.util.Map.Entry<GameWorld.ActiveRocket, float[]>> it = rocketPrev.entrySet().iterator();
+        while (it.hasNext()) {
+            java.util.Map.Entry<GameWorld.ActiveRocket, float[]> e = it.next();
+            if (alive.contains(e.getKey())) continue;
+            float[] pos = e.getValue();
+            fx.sparks(pos[0], pos[1] + 0.5f, pos[2], 30, 8f, 1f, 0.6f, 0.2f, 0.6f);
+            fx.smoke(pos[0], pos[1] + 0.5f, pos[2], 8, 0.45f, 0.45f, 0.48f, 0.6f, 1f, 3f, 1.1f);
+            it.remove();
+        }
+
+        fx.update(dt);
     }
 
     private void drawKart(GameWorld.Kart k) {
@@ -613,15 +1002,19 @@ public class GameRenderer implements GLSurfaceView.Renderer {
                 "varying vec2 vUV;\n" +
                 "varying vec3 vColor;\n" +
                 "varying float vDist;\n" +
+                "varying vec3 vView;\n" +
                 "void main() {\n" +
                 "  vec4 wp = uModel * vec4(aPos, 1.0);\n" +
                 "  vNormal = normalize((uModel * vec4(aNormal, 0.0)).xyz);\n" +
                 "  vUV = aUV;\n" +
                 "  vColor = aColor;\n" +
-                "  vDist = length(uCamPos - wp.xyz);\n" +
+                "  vView = uCamPos - wp.xyz;\n" +
+                "  vDist = length(vView);\n" +
                 "  gl_Position = uMVP * vec4(aPos, 1.0);\n" +
                 "}\n";
 
+        // Warm sun + cool sky fill, Blinn specular and rim light (uSpec per object type),
+        // ACES filmic tone mapping before fog so the fog still matches the sky gradient.
         String fs3d =
                 "precision mediump float;\n" +
                 "uniform vec3 uSunDir;\n" +
@@ -631,21 +1024,34 @@ public class GameRenderer implements GLSurfaceView.Renderer {
                 "uniform vec3 uEmissive;\n" +
                 "uniform float uHasTex;\n" +
                 "uniform sampler2D uTex;\n" +
+                "uniform float uSpec;\n" +
+                "uniform float uExposure;\n" +
                 "varying vec3 vNormal;\n" +
                 "varying vec2 vUV;\n" +
                 "varying vec3 vColor;\n" +
                 "varying float vDist;\n" +
+                "varying vec3 vView;\n" +
+                "vec3 aces(vec3 x) {\n" +
+                "  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n" +
+                "}\n" +
                 "void main() {\n" +
                 "  vec3 albedo = vColor * uBaseColor.rgb;\n" +
                 "  if (uHasTex > 0.5) {\n" +
                 "    albedo *= texture2D(uTex, vUV).rgb;\n" +
                 "  }\n" +
                 "  vec3 n = normalize(vNormal);\n" +
-                "  float sun = max(dot(n, normalize(uSunDir)), 0.0);\n" +
-                "  float hemi = n.y * 0.25 + 0.75;\n" +
-                "  vec3 lit = albedo * (0.48 * hemi + 0.70 * sun) + uEmissive;\n" +
+                "  vec3 L = normalize(uSunDir);\n" +
+                "  vec3 V = normalize(vView);\n" +
+                "  float sun = max(dot(n, L), 0.0);\n" +
+                "  float hemi = n.y * 0.3 + 0.7;\n" +
+                "  vec3 lit = albedo * (vec3(0.46, 0.50, 0.58) * hemi + vec3(0.88, 0.83, 0.74) * sun);\n" +
+                "  vec3 H = normalize(L + V);\n" +
+                "  float spec = pow(max(dot(n, H), 0.0), 40.0) * uSpec * sun;\n" +
+                "  float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0) * uSpec * 0.5;\n" +
+                "  lit += vec3(spec) + vec3(0.75, 0.85, 1.0) * rim + uEmissive;\n" +
+                "  vec3 col = aces(lit * uExposure);\n" +
                 "  float fogF = 1.0 - exp(-pow(vDist * uFogDensity, 2.0));\n" +
-                "  vec3 col = mix(lit, uFogColor, clamp(fogF, 0.0, 1.0));\n" +
+                "  col = mix(col, uFogColor, clamp(fogF, 0.0, 1.0));\n" +
                 "  gl_FragColor = vec4(col, 1.0);\n" +
                 "}\n";
 
@@ -664,6 +1070,44 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         uEmissive = GLES20.glGetUniformLocation(prog3d, "uEmissive");
         uHasTex = GLES20.glGetUniformLocation(prog3d, "uHasTex");
         uTex = GLES20.glGetUniformLocation(prog3d, "uTex");
+        uSpec = GLES20.glGetUniformLocation(prog3d, "uSpec");
+        uExposure = GLES20.glGetUniformLocation(prog3d, "uExposure");
+
+        // Particles / glows (point sprites) and blob shadows (textured triangles)
+        String vsFx =
+                "uniform mat4 uVP;\n" +
+                "uniform float uScale;\n" +
+                "attribute vec3 aPos;\n" +
+                "attribute vec4 aCol;\n" +
+                "attribute float aSize;\n" +
+                "attribute vec2 aUV;\n" +
+                "varying vec4 vCol;\n" +
+                "varying vec2 vUV;\n" +
+                "void main() {\n" +
+                "  vCol = aCol;\n" +
+                "  vUV = aUV;\n" +
+                "  gl_Position = uVP * vec4(aPos, 1.0);\n" +
+                "  gl_PointSize = max(1.0, aSize * uScale / max(gl_Position.w, 0.1));\n" +
+                "}\n";
+        String fsFx =
+                "precision mediump float;\n" +
+                "uniform sampler2D uTex;\n" +
+                "uniform float uPoint;\n" +
+                "varying vec4 vCol;\n" +
+                "varying vec2 vUV;\n" +
+                "void main() {\n" +
+                "  vec2 uv = uPoint > 0.5 ? gl_PointCoord : vUV;\n" +
+                "  gl_FragColor = texture2D(uTex, uv) * vCol;\n" +
+                "}\n";
+        progFx = linkProgram(vsFx, fsFx);
+        fxPos = GLES20.glGetAttribLocation(progFx, "aPos");
+        fxCol = GLES20.glGetAttribLocation(progFx, "aCol");
+        fxSize = GLES20.glGetAttribLocation(progFx, "aSize");
+        fxUV = GLES20.glGetAttribLocation(progFx, "aUV");
+        uFxVP = GLES20.glGetUniformLocation(progFx, "uVP");
+        uFxScale = GLES20.glGetUniformLocation(progFx, "uScale");
+        uFxTex = GLES20.glGetUniformLocation(progFx, "uTex");
+        uFxPoint = GLES20.glGetUniformLocation(progFx, "uPoint");
 
         String vsSky =
                 "attribute vec2 aPos;\n" +
