@@ -19,27 +19,31 @@ const browser = await puppeteer.launch({
          '--enable-webgl', '--window-size=1280,720', '--autoplay-policy=no-user-gesture-required'],
 });
 let failed = 0;
-for (const id of TRACKS) {
+async function exportTrack(id) {
   const page = await browser.newPage();
   await page.setViewport({ width: 1280, height: 720 });
   page.on('pageerror', e => console.log('[pageerror]', id, String(e).slice(0, 300)));
   try {
-    await page.goto(URL, { waitUntil: 'load', timeout: 300000 });
-    await page.evaluate(t => localStorage.setItem('tt-level', t), id);
-    await page.reload({ waitUntil: 'load', timeout: 300000 });
+    // The game picks its track from ?level= (before localStorage "tt-level")
+    await page.goto(URL + '?level=' + id, { waitUntil: 'domcontentloaded', timeout: 600000 });
     await page.waitForFunction(() => window.__G && window.__G.scene && window.__G.scene.children.length > 40 && window.__G.track,
-      { timeout: 300000, polling: 1000 });
+      { timeout: 600000, polling: 1000 });
     await new Promise(r => setTimeout(r, 6000));
-    const level = await page.evaluate(() => localStorage.getItem('tt-level'));
+    const level = await page.evaluate(() => new URLSearchParams(location.search).get('level') + ' N=' + window.__G.track.N);
     const res = await page.evaluate(EXPORTER);
-    const file = path.join(OUT, id + '.ttscene');
-    fs.writeFileSync(file, Buffer.from(res.b64, 'base64'));
-    console.log('exported', id, '(level ' + level + ')', JSON.stringify(res.info));
+    fs.writeFileSync(path.join(OUT, id + '.ttscene'), Buffer.from(res.b64, 'base64'));
+    console.log('exported', id, '(' + level + ')', JSON.stringify(res.info));
+    return true;
   } catch (e) {
-    failed++;
     console.log('FAILED', id, String(e).slice(0, 500));
+    return false;
+  } finally {
+    await page.close();
   }
-  await page.close();
+}
+
+for (const id of TRACKS) {
+  if (!(await exportTrack(id)) && !(await exportTrack(id))) failed++;
 }
 await browser.close();
 if (failed === TRACKS.length) process.exit(1);
