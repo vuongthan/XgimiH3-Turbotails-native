@@ -1,0 +1,56 @@
+name: Export web scenery
+
+# Loads the web version in headless Chrome, exports each track's scenery to
+# app/src/main/assets/scenes/*.ttscene, commits them, then builds the APK with them.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/**"
+      - ".github/workflows/scenes.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install puppeteer
+        working-directory: tools
+        run: npm install --no-save --no-package-lock puppeteer@22.15.0
+
+      - name: Export scenes
+        run: node tools/export_scenes.mjs
+
+      - name: Commit scenes
+        run: |
+          ls -la app/src/main/assets/scenes
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/assets/scenes
+          git diff --cached --quiet || (git commit -m "Export web scenery (.ttscene)" && git push)
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TurboTails-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
