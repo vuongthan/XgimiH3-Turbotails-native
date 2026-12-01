@@ -25,6 +25,14 @@ Native Android **OpenGL ES 2.0** kart racing engine built for **Xgimi H3** (Andr
   - 2 Gamepads connected: Pad 1 → P1, Pad 2 → P2.
   - 1 Gamepad + Remote/Keyboard: Remote/Keyboard → P1, Gamepad → P2 (can swap in Pause menu).
   - `Stick / D-Pad`: Steer · `A / R2`: Gas · `B / L2`: Brake · `RB / X`: Drift · `Y`: Turbo · `LB`: Item · `Start`: Pause.
+  - Generic USB pads ("Twin USB Joystick" / DragonRise, sending `BUTTON_1..12`) work out of the box:
+    `✕(3) / R2(8)`: Gas · `○(2) / L2(7)`: Brake · `□(4) / R1(6)`: Drift · `△(1)`: Turbo · `L1(5)`: Item · `Start(10)`: Pause.
+    With a twin USB adapter in 1-Player mode, both halves drive P1.
+- **Controller setup (v2.1):** main-menu row **TAY CẦM** (or Pause → **CÀI NÚT TAY CẦM**) records one button
+  (or trigger) per action — Gas, Brake, Drift, Turbo, Item, Pause — saved per controller model.
+  On the TV remote: OK skips a step, BACK cancels; ◀ on the TAY CẦM row restores the defaults.
+- **Racer preview (v2.1):** the title screen shows the selected racer's kart + driver on a 3D turntable and the
+  demo camera follows that racer; moving to the P2 RACER row shows P2's pick.
 - **Shared USB Keyboard (2P):**
   - **P1:** `W A S D` + `Space` (Drift) + `Left Shift` (Turbo) + `E` (Item)
   - **P2:** `Arrows` + `Enter` (Drift) + `Right Shift` (Turbo) + `Right Ctrl` (Item)
