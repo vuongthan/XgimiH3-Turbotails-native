@@ -32,7 +32,7 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
 
         sound = new SoundEngine(this);
-        input = new InputManager();
+        input = new InputManager(new PadMapping(this));
         try {
             world = new GameWorld(getAssets(), sound);
         } catch (IOException e) {
