@@ -12,7 +12,7 @@ import android.view.View;
 
 import java.util.Locale;
 
-public class HudOverlayView extends View implements InputManager.MenuKeyListener {
+public class HudOverlayView extends View implements InputManager.MenuKeyListener, InputManager.CaptureListener {
 
     private final GameWorld world;
     private final InputManager input;
@@ -20,13 +20,27 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
     private final GameRenderer renderer;
     private final Runnable exitCallback;
 
+    // Title rows: 0 MODE, 1 TRACK, 2 P1 RACER, 3 P2 RACER, 4 SPLIT, 5 CONTROLLER, 6 START RACE
+    private static final int ROW_CONTROLLER = 5, ROW_START = 6, TITLE_ROWS = 7;
+    // Pause rows: 0 RESUME, 1 RESTART, 2 SPLIT, 3 AUTO-GAS, 4 SWAP, 5 CONTROLLER SETUP, 6 SOUND, 7 MAIN MENU
+    private static final int PAUSE_ROWS = 8;
+
     // Menu cursors
-    private int titleRow = 5; // default on START RACE so OK starts fast!
+    private int titleRow = ROW_START; // default on START RACE so OK starts fast!
     private int modeIdx = 1;  // default 2P SPLIT SCREEN! (0=1P, 1=2P, 2=GP1P, 3=GP2P)
     private int pauseRow = 0;
     private long backPressAt = 0L;
     private String exitToast = "";
     private long exitToastUntil = 0L;
+
+    // Controller setup ("CÀI NÚT TAY CẦM"): record one button per action from a single controller
+    private boolean setupActive = false;
+    private int setupStep = 0;
+    private String setupModel = null;
+    private String setupDevName = "";
+    private final int[] setupBind = new int[PadMapping.COUNT];
+    private String setupFlash = "";
+    private long setupFlashUntil = 0L;
 
     private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -58,7 +72,9 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
     public void onMenuNav(int playerSlot, int keyCode) {
         synchronized (world) {
             sound.playSfx(sound.sfxClick);
-            if (world.state == GameWorld.State.TITLE) {
+            if (setupActive) {
+                if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER) skipSetupStep();
+            } else if (world.state == GameWorld.State.TITLE) {
                 handleTitleNav(playerSlot, keyCode);
             } else if (world.state == GameWorld.State.PAUSED) {
                 handlePauseNav(keyCode);
@@ -82,10 +98,10 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
         }
 
         if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-            titleRow = (titleRow + 5) % 6;
+            titleRow = (titleRow + TITLE_ROWS - 1) % TITLE_ROWS;
             if (!is2P && titleRow == 3) titleRow = 2;
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-            titleRow = (titleRow + 1) % 6;
+            titleRow = (titleRow + 1) % TITLE_ROWS;
             if (!is2P && titleRow == 3) titleRow = 4;
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
             int dir = (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) ? -1 : 1;
@@ -107,6 +123,9 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
                 }
             } else if (titleRow == 4) {
                 world.splitTopBottom = !world.splitTopBottom;
+            } else if (titleRow == ROW_CONTROLLER) {
+                if (dir < 0) resetControllerMapping();
+                else startSetup();
             }
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
             if (titleRow == 0) {
@@ -117,6 +136,8 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
                 world.setupTrack((world.trackCursor + 1) % 4);
             } else if (titleRow == 4) {
                 world.splitTopBottom = !world.splitTopBottom;
+            } else if (titleRow == ROW_CONTROLLER) {
+                startSetup();
             } else {
                 startFromMenu();
             }
@@ -135,9 +156,9 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
 
     private void handlePauseNav(int keyCode) {
         if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-            pauseRow = (pauseRow + 6) % 7;
+            pauseRow = (pauseRow + PAUSE_ROWS - 1) % PAUSE_ROWS;
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-            pauseRow = (pauseRow + 1) % 7;
+            pauseRow = (pauseRow + 1) % PAUSE_ROWS;
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER
                 || keyCode == KeyEvent.KEYCODE_DPAD_LEFT
                 || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
@@ -162,10 +183,13 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
                 case 4: // Swap P1/P2 pads
                     input.swapPadsIn2P = !input.swapPadsIn2P;
                     break;
-                case 5: // Sound
+                case 5: // Controller setup
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER) startSetup();
+                    break;
+                case 6: // Sound
                     sound.toggleMute();
                     break;
-                case 6: // Main Menu
+                case 7: // Main Menu
                     if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
                         renderer.resetCameras();
                         world.setupTitleDemo();
@@ -508,6 +532,7 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
                 "SPLIT SCREEN: " + (world.splitTopBottom ? "TOP / BOTTOM" : "LEFT / RIGHT"),
                 "AUTO-GAS: " + input.autoGasMode.name(),
                 "SWAP P1 / P2 CONTROLLERS",
+                "CÀI NÚT TAY CẦM",
                 "SOUND: " + (sound.isMuted() ? "OFF" : "ON"),
                 "MAIN MENU"
         };
