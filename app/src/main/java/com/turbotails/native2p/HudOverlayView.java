@@ -431,7 +431,7 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
 
         // Logo + Version Badge
         drawOutlinedText(c, "TURBO TAILS", padX, h * 0.11f, h * 0.075f, 0xFFFFE14A, Paint.Align.LEFT);
-        drawOutlinedText(c, "v2.0.0-native  ·  OpenGL ES 2.0  ·  2P SPLIT-SCREEN", padX, h * 0.16f, h * 0.023f, 0xFF7BE8FF, Paint.Align.LEFT);
+        drawOutlinedText(c, "v2.2.0-native  ·  OpenGL ES 2.0  ·  2P SPLIT-SCREEN", padX, h * 0.16f, h * 0.023f, 0xFF7BE8FF, Paint.Align.LEFT);
 
         int padCount = input.getGamepadCount();
         String ctrlInfo = padCount >= 2 ? (padCount + " Gamepads Connected (P1 + P2 Ready!)")
