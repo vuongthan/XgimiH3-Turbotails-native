@@ -27,9 +27,37 @@ public class InputManager {
         public float rTrigger;
         public float lTrigger;
         public boolean dpadLeft, dpadRight, dpadUp, dpadDown;
-        public boolean btnA, btnB, btnX, btnY, btnL1, btnR1;
-        public boolean prevTurbo, prevItem;
+        /** PadMapping actions held via buttons / via axes (triggers bound in the setup screen). */
+        public final boolean[] keyAct = new boolean[PadMapping.COUNT];
+        public final boolean[] axisAct = new boolean[PadMapping.COUNT];
+        public boolean prevTurbo, prevItem, prevAxisPause;
+
+        boolean act(int a) { return keyAct[a] || axisAct[a]; }
     }
+
+    /** Receives the next gamepad button/axis while the controller setup screen is recording. */
+    public interface CaptureListener {
+        void onCaptured(InputDevice dev, int binding);
+    }
+
+    private final PadMapping mapping;
+    private volatile CaptureListener capture;
+    private final Map<Integer, float[]> captureRest = new HashMap<>();
+
+    public InputManager(PadMapping mapping) {
+        this.mapping = mapping;
+    }
+
+    public PadMapping getMapping() { return mapping; }
+
+    public void startCapture(CaptureListener l) {
+        synchronized (captureRest) { captureRest.clear(); }
+        capture = l;
+    }
+
+    public void stopCapture() { capture = null; }
+
+    public boolean isCapturing() { return capture != null; }
 
     public enum AutoGasMode { AUTO, ON, OFF }
     public AutoGasMode autoGasMode = AutoGasMode.AUTO;
@@ -71,15 +99,18 @@ public class InputManager {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice dev = InputDevice.getDevice(id);
             if (dev == null) continue;
-            int src = dev.getSources();
-            boolean isPad = ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)
-                    || ((src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK);
+            // Only real gamepads: the Xgimi Bluetooth remote also reports a joystick source
+            boolean isPad = isGamepadDevice(dev);
             if (isPad && !dev.isVirtual() && !pads.containsKey(id)) {
                 pads.put(id, new PadState());
                 pads.get(id).deviceId = id;
                 padIds.add(id);
             }
         }
+    }
+
+    private static boolean isGamepadDevice(InputDevice dev) {
+        return dev != null && (dev.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
     }
 
     private PadState ensurePad(int deviceId) {
@@ -98,7 +129,28 @@ public class InputManager {
         if ((src & InputDevice.SOURCE_JOYSTICK) == 0 && (src & InputDevice.SOURCE_GAMEPAD) == 0) {
             return false;
         }
+        if (!isGamepadDevice(ev.getDevice())) return false;
+        CaptureListener cap = capture;
+        if (cap != null) {
+            // Record a trigger/stick: compare against the value seen when recording started
+            float[] rest;
+            synchronized (captureRest) {
+                rest = captureRest.get(ev.getDeviceId());
+                if (rest == null) captureRest.put(ev.getDeviceId(), PadMapping.sampleAxes(ev));
+            }
+            if (rest != null) {
+                int b = PadMapping.detectAxis(ev, rest);
+                if (b != 0) cap.onCaptured(ev.getDevice(), b);
+            }
+            return true;
+        }
+
         PadState ps = ensurePad(ev.getDeviceId());
+        int[] custom = mapping.custom(ev.getDevice());
+        for (int a = 0; a < PadMapping.COUNT; a++) ps.axisAct[a] = mapping.axisActionHeld(custom, a, ev);
+        if (ps.axisAct[PadMapping.PAUSE] && !ps.prevAxisPause && menuListener != null) menuListener.onPausePressed();
+        ps.prevAxisPause = ps.axisAct[PadMapping.PAUSE];
+
         float x = ev.getAxisValue(MotionEvent.AXIS_X);
         if (Math.abs(x) < 0.14f) x = 0f;
         ps.axisX = x;
@@ -150,39 +202,51 @@ public class InputManager {
             return false;
         }
 
+        boolean isDpadKey = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN;
+        boolean isPadEvent = ((ev.getSource() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)
+                || KeyEvent.isGamepadButton(code);
+
+        // Controller setup screen is recording: the next gamepad button becomes the binding
+        CaptureListener cap = capture;
+        if (cap != null && isPadEvent && !isDpadKey && code != KeyEvent.KEYCODE_BACK) {
+            if (down && !repeat) cap.onCaptured(ev.getDevice(), code);
+            return true;
+        }
+
         if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
             if (down && !repeat && menuListener != null) menuListener.onBackPressed();
             return true;
         }
-        if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_BUTTON_START || code == KeyEvent.KEYCODE_P) {
+        if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_P) {
             if (down && !repeat && menuListener != null) menuListener.onPausePressed();
             return true;
         }
-
-        boolean isPadEvent = ((ev.getSource() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)
-                || KeyEvent.isGamepadButton(code);
 
         if (isPadEvent) {
             PadState ps = ensurePad(ev.getDeviceId());
             int slot = padSlotFor(ev.getDeviceId());
             switch (code) {
-                case KeyEvent.KEYCODE_BUTTON_A: ps.btnA = down; break;
-                case KeyEvent.KEYCODE_BUTTON_B: ps.btnB = down; break;
-                case KeyEvent.KEYCODE_BUTTON_X: ps.btnX = down; break;
-                case KeyEvent.KEYCODE_BUTTON_Y: ps.btnY = down; break;
-                case KeyEvent.KEYCODE_BUTTON_L1: ps.btnL1 = down; break;
-                case KeyEvent.KEYCODE_BUTTON_R1: ps.btnR1 = down; break;
                 case KeyEvent.KEYCODE_DPAD_LEFT: ps.dpadLeft = down; break;
                 case KeyEvent.KEYCODE_DPAD_RIGHT: ps.dpadRight = down; break;
                 case KeyEvent.KEYCODE_DPAD_UP: ps.dpadUp = down; break;
                 case KeyEvent.KEYCODE_DPAD_DOWN: ps.dpadDown = down; break;
             }
-            if (!inRace && down && !repeat && menuListener != null) {
-                if (code == KeyEvent.KEYCODE_BUTTON_A) menuListener.onMenuNav(slot, KeyEvent.KEYCODE_DPAD_CENTER);
-                else if (code == KeyEvent.KEYCODE_BUTTON_B) menuListener.onBackPressed();
-                else if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
-                        || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
-                    menuListener.onMenuNav(slot, code);
+            int act = isDpadKey ? -1 : mapping.actionForKey(ev.getDevice(), code);
+            if (act >= 0) ps.keyAct[act] = down;
+
+            if (down && !repeat && menuListener != null) {
+                if (act == PadMapping.PAUSE) {
+                    menuListener.onPausePressed();
+                } else if (!inRace) {
+                    if (act == PadMapping.GAS || code == KeyEvent.KEYCODE_BUTTON_A) {
+                        menuListener.onMenuNav(slot, KeyEvent.KEYCODE_DPAD_CENTER);
+                    } else if (act == PadMapping.BRAKE || code == KeyEvent.KEYCODE_BUTTON_B
+                            || code == KeyEvent.KEYCODE_BUTTON_SELECT || code == KeyEvent.KEYCODE_BUTTON_9) {
+                        menuListener.onBackPressed();
+                    } else if (isDpadKey) {
+                        menuListener.onMenuNav(slot, code);
+                    }
                 }
             }
             return true;
@@ -299,11 +363,11 @@ public class InputManager {
     public void updateFrameInputs(boolean twoPlayerMode) {
         refreshConnectedPads();
         if (!twoPlayerMode) {
-            PadState gp = padIds.isEmpty() ? null : pads.get(padIds.get(0));
-            boolean hasPad = gp != null;
+            // 1P: every connected pad drives P1 (a twin USB adapter shows up as two pads)
+            boolean hasPad = !padIds.isEmpty();
             boolean autoGas = isRemoteAutoGas(hasPad);
             applyRemoteOrKeyboard1P(p1, autoGas);
-            if (gp != null) mergePad(p1, gp);
+            for (int id : padIds) mergePad(p1, pads.get(id));
         } else {
             if (padIds.size() >= 2) {
                 PadState gpA = pads.get(padIds.get(0));
@@ -360,15 +424,15 @@ public class InputManager {
             padSteer = -Math.signum(gp.axisX) * (float) Math.pow(norm, 1.25);
         }
         if (Math.abs(padSteer) > Math.abs(out.steer)) out.steer = padSteer;
-        if (gp.btnA || gp.rTrigger > 0.3f) out.accel = true;
-        if (gp.btnB || gp.lTrigger > 0.3f) out.brake = true;
-        if (gp.btnR1 || gp.btnX) out.drift = true;
+        if (gp.act(PadMapping.GAS) || gp.rTrigger > 0.3f) out.accel = true;
+        if (gp.act(PadMapping.BRAKE) || gp.lTrigger > 0.3f) out.brake = true;
+        if (gp.act(PadMapping.DRIFT)) out.drift = true;
 
-        boolean tNow = gp.btnY;
+        boolean tNow = gp.act(PadMapping.TURBO);
         if (tNow && !gp.prevTurbo) out.turboPressed = true;
         gp.prevTurbo = tNow;
 
-        boolean iNow = gp.btnL1;
+        boolean iNow = gp.act(PadMapping.ITEM);
         if (iNow && !gp.prevItem) out.itemPressed = true;
         gp.prevItem = iNow;
     }
