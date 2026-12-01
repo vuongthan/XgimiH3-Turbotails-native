@@ -220,14 +220,26 @@ public class TrackData {
         buildPadMesh();
     }
 
-    private void buildRoadMesh() {
-        // Build multi-strip road: left curb, road surface, right curb per segment
-        // 6 vertices per slice -> 6*N vertices (~12k max, fits easily in uint16!)
-        int slices = N;
-        float[] verts = new float[slices * 6 * 11];
-        List<Short> idxList = new ArrayList<>(slices * 18);
+    /** World length of one road texture tile (one centre-line dash + gap). */
+    private static final float ROAD_TILE = 12f;
 
-        for (int i = 0; i < slices; i++) {
+    private void buildRoadMesh() {
+        // Build multi-strip road: left curb, road surface, right curb per segment.
+        // 6 vertices per slice, plus one closing slice (copy of slice 0) so the texture V runs on
+        // continuously round the lap -> 6*(N+1) vertices (~12k max, fits easily in uint16!)
+        int slices = N;
+        float[] dist = new float[slices + 1];
+        for (int s = 1; s <= slices; s++) {
+            int a = s - 1, b = s % slices;
+            dist[s] = dist[s - 1] + (float) Math.hypot(px[b] - px[a], pz[b] - pz[a]);
+        }
+        float tile = dist[slices] / Math.max(1, Math.round(dist[slices] / ROAD_TILE));
+
+        float[] verts = new float[(slices + 1) * 6 * 11];
+        List<Short> idxList = new ArrayList<>(slices * 30);
+
+        for (int s = 0; s <= slices; s++) {
+            int i = s % slices;
             float rx = -tz[i];
             float rz = tx[i];
             float halfW = wall[i];
@@ -266,39 +278,44 @@ public class TrackData {
                 rdR = 0.28f; rdG = 0.22f; rdB = 0.28f;
             }
 
-            // 6 positions across slice: -curbW, -halfW, -0.35, +0.35, +halfW, +curbW
+            // 6 positions across slice: -curbW, -halfW, -0.45, +0.45, +halfW, +curbW
             float[] offsets = {-curbW, -halfW, -0.45f, 0.45f, halfW, curbW};
             float[] ys = {y + 0.18f, y + 0.02f, y + 0.03f, y + 0.03f, y + 0.02f, y + 0.18f};
+            // Texture U across the road (see ProcTextures.road): curbs 0..0.1 / 0.9..1, asphalt in between
+            float centre = 0.4f * 0.45f / Math.max(1f, halfW);
+            float[] us = {0f, 0.1f, 0.5f - centre, 0.5f + centre, 0.9f, 1f};
+            float tv = dist[s] / tile;
             for (int c = 0; c < 6; c++) {
-                int base = (i * 6 + c) * 11;
+                int base = (s * 6 + c) * 11;
                 verts[base] = px[i] + rx * offsets[c];
                 verts[base + 1] = ys[c];
                 verts[base + 2] = pz[i] + rz * offsets[c];
                 verts[base + 3] = 0f;
                 verts[base + 4] = 1f;
                 verts[base + 5] = 0f;
-                verts[base + 6] = 0f;
-                verts[base + 7] = 0f;
+                verts[base + 6] = us[c];
+                verts[base + 7] = tv;
                 if (c == 0 || c == 5) {
                     verts[base + 8] = crR; verts[base + 9] = crG; verts[base + 10] = crB;
                 } else if (startBand && c >= 1 && c <= 4) {
                     boolean chk = ((i + c) % 2) == 0;
-                    verts[base + 8] = chk ? 0.96f : 0.10f;
-                    verts[base + 9] = chk ? 0.96f : 0.10f;
-                    verts[base + 10] = chk ? 0.98f : 0.12f;
-                } else if ((c == 2 || c == 3) && ((i / 4) % 2 == 0)) {
-                    // Dashed center stripe
-                    verts[base + 8] = 0.96f; verts[base + 9] = 0.90f; verts[base + 10] = 0.45f;
+                    verts[base + 8] = (chk ? 0.96f : 0.10f) / ProcTextures.ROAD_LUM;
+                    verts[base + 9] = (chk ? 0.96f : 0.10f) / ProcTextures.ROAD_LUM;
+                    verts[base + 10] = (chk ? 0.98f : 0.12f) / ProcTextures.ROAD_LUM;
                 } else {
-                    verts[base + 8] = rdR; verts[base + 9] = rdG; verts[base + 10] = rdB;
+                    // Lines and the centre dash now come from the texture; vertex colour only tints
+                    verts[base + 8] = rdR / ProcTextures.ROAD_LUM;
+                    verts[base + 9] = rdG / ProcTextures.ROAD_LUM;
+                    verts[base + 10] = rdB / ProcTextures.ROAD_LUM;
                 }
             }
 
-            int next = (i + 1) % slices;
-            if (!gap && !inGap(next)) {
+            if (s == slices) continue;
+            int next = s + 1;
+            if (!gap && !inGap(next % slices)) {
                 for (int q = 0; q < 5; q++) {
-                    short a = (short) (i * 6 + q);
-                    short b = (short) (i * 6 + q + 1);
+                    short a = (short) (s * 6 + q);
+                    short b = (short) (s * 6 + q + 1);
                     short c = (short) (next * 6 + q);
                     short d = (short) (next * 6 + q + 1);
                     idxList.add(a); idxList.add(c); idxList.add(b);
@@ -326,13 +343,18 @@ public class TrackData {
             float baseY = "volcano".equals(id) ? -1.5f : -1.2f;
             // Water / lava outer plane
             addQuad(v, idx, -S, baseY, -S, S, baseY, -S, S, baseY, S, -S, baseY, S,
-                    water[0], water[1], water[2]);
+                    water[0] / ProcTextures.GROUND_LUM, water[1] / ProcTextures.GROUND_LUM,
+                    water[2] / ProcTextures.GROUND_LUM);
 
             // Inner island / ground grid with gentle height near track
             int G = 32;
             float span = 420f;
+            float cell = 2f * span / G;
             int baseV = v.size() / 11;
             LocateResult lr = new LocateResult();
+            // Pass 1: heights and colours, so pass 2 can shade hills with real normals
+            float[] hgt = new float[(G + 1) * (G + 1)];
+            float[] col = new float[(G + 1) * (G + 1) * 3];
             for (int gz = 0; gz <= G; gz++) {
                 float wz = -span + (2f * span * gz) / G;
                 for (int gx = 0; gx <= G; gx++) {
@@ -360,10 +382,31 @@ public class TrackData {
                             cr = 0.30f; cg = 0.25f; cb = 0.34f;
                         }
                     }
-                    v.add(wx); v.add(gy); v.add(wz);
-                    v.add(0f); v.add(1f); v.add(0f);
-                    v.add(0f); v.add(0f);
-                    v.add(cr); v.add(cg); v.add(cb);
+                    int gi = gz * (G + 1) + gx;
+                    hgt[gi] = gy;
+                    col[gi * 3] = cr;
+                    col[gi * 3 + 1] = cg;
+                    col[gi * 3 + 2] = cb;
+                }
+            }
+            // Pass 2: vertices with slope normals and planar UVs for the detail texture
+            for (int gz = 0; gz <= G; gz++) {
+                float wz = -span + (2f * span * gz) / G;
+                for (int gx = 0; gx <= G; gx++) {
+                    float wx = -span + (2f * span * gx) / G;
+                    int gi = gz * (G + 1) + gx;
+                    float hl = hgt[gz * (G + 1) + Math.max(0, gx - 1)];
+                    float hr = hgt[gz * (G + 1) + Math.min(G, gx + 1)];
+                    float hd = hgt[Math.max(0, gz - 1) * (G + 1) + gx];
+                    float hu = hgt[Math.min(G, gz + 1) * (G + 1) + gx];
+                    float nx = hl - hr, ny = 2f * cell, nz = hd - hu;
+                    float nl = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+                    v.add(wx); v.add(hgt[gi]); v.add(wz);
+                    v.add(nx / nl); v.add(ny / nl); v.add(nz / nl);
+                    v.add(wx / 9f); v.add(wz / 9f);
+                    v.add(col[gi * 3] / ProcTextures.GROUND_LUM);
+                    v.add(col[gi * 3 + 1] / ProcTextures.GROUND_LUM);
+                    v.add(col[gi * 3 + 2] / ProcTextures.GROUND_LUM);
                 }
             }
             for (int gz = 0; gz < G; gz++) {
@@ -380,7 +423,7 @@ public class TrackData {
             // Sky Castle: fluffy cloud sea beneath the floating track
             float S = 700f;
             addQuad(v, idx, -S, 6f, -S, S, 6f, -S, S, 6f, S, -S, 6f, S,
-                    0.82f, 0.88f, 0.98f);
+                    0.82f / ProcTextures.GROUND_LUM, 0.88f / ProcTextures.GROUND_LUM, 0.98f / ProcTextures.GROUND_LUM);
         }
 
         float[] verts = new float[v.size()];
@@ -448,7 +491,8 @@ public class TrackData {
         for (float[] p : pts) {
             v.add(p[0]); v.add(p[1]); v.add(p[2]);
             v.add(0f); v.add(1f); v.add(0f);
-            v.add(0f); v.add(0f);
+            // Planar UV: big water / cloud planes get the same detail texture as the ground
+            v.add(p[0] / 24f); v.add(p[2] / 24f);
             v.add(r); v.add(g); v.add(b);
         }
         idx.add((short) base); idx.add((short) (base + 1)); idx.add((short) (base + 2));
