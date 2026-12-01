@@ -1,12 +1,14 @@
 package com.turbotails.native2p;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.View;
 
@@ -48,6 +50,13 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
     private final Paint pTextOutline = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rf = new RectF();
     private final Path mapPath = new Path();
+    private final Paint pIcon = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+
+    // Item slot: last item seen per player and when it arrived (drives the short roulette)
+    private final GameWorld.ItemType[] hudItem = {GameWorld.ItemType.NONE, GameWorld.ItemType.NONE};
+    private final long[] hudItemAt = new long[2];
+    private static final GameWorld.ItemType[] ROULETTE = {GameWorld.ItemType.CHILI, GameWorld.ItemType.ROCKET,
+            GameWorld.ItemType.SHIELD, GameWorld.ItemType.STAR, GameWorld.ItemType.BOLT};
 
     private static final String[] MODE_LABELS = {"1 PLAYER", "2P SPLIT SCREEN", "GRAND PRIX 1P", "GRAND PRIX 2P"};
     private static final String[] ORD = {"1ST", "2ND", "3RD", "4TH", "5TH", "6TH"};
@@ -431,7 +440,7 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
 
         // Logo + Version Badge
         drawOutlinedText(c, "TURBO TAILS", padX, h * 0.11f, h * 0.075f, 0xFFFFE14A, Paint.Align.LEFT);
-        drawOutlinedText(c, "v2.2.0-native  ·  OpenGL ES 2.0  ·  2P SPLIT-SCREEN", padX, h * 0.16f, h * 0.023f, 0xFF7BE8FF, Paint.Align.LEFT);
+        drawOutlinedText(c, "v2.3.0-native  ·  OpenGL ES 2.0  ·  2P SPLIT-SCREEN", padX, h * 0.16f, h * 0.023f, 0xFF7BE8FF, Paint.Align.LEFT);
 
         int padCount = input.getGamepadCount();
         String ctrlInfo = padCount >= 2 ? (padCount + " Gamepads Connected (P1 + P2 Ready!)")
@@ -566,16 +575,8 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
                 playerIdx == 0 ? 0xFFFFE14A : 0xFF7BE8FF, Paint.Align.LEFT);
         drawOutlinedText(c, "COINS " + k.coins, vx + pad, vy + 76f * s, 22f * s, 0xFFFFD23F, Paint.Align.LEFT);
 
-        // Top-center: Held Item pill
-        if (k.item != GameWorld.ItemType.NONE) {
-            rf.set(vx + vw / 2f - 86f * s, vy + 14f * s, vx + vw / 2f + 86f * s, vy + 62f * s);
-            pFill.setColor(0xD0122868);
-            c.drawRoundRect(rf, 16f * s, 16f * s, pFill);
-            pStroke.setColor(0xFFFFE14A);
-            pStroke.setStrokeWidth(3f * s);
-            c.drawRoundRect(rf, 16f * s, 16f * s, pStroke);
-            drawOutlinedText(c, k.item.name(), vx + vw / 2f, vy + 47f * s, 23f * s, Color.WHITE, Paint.Align.CENTER);
-        }
+        // Top-center: item slot with the item's 3D icon (short roulette after a box, like the web version)
+        drawItemSlot(c, playerIdx, k, vx + vw / 2f, vy + 12f * s, s);
 
         // Bottom-left: Big Rank (1ST..6TH)
         int rIdx = Math.max(0, Math.min(5, k.rank - 1));
@@ -611,6 +612,58 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
         // Per-player toast
         if (k.toastT > 0f && !k.toast.isEmpty()) {
             drawOutlinedText(c, k.toast, vx + vw / 2f, vy + vh * 0.34f, 34f * s, 0xFFFFE14A, Paint.Align.CENTER);
+        }
+    }
+
+    private void drawItemSlot(Canvas c, int p, GameWorld.Kart k, float cx, float top, float s) {
+        long now = SystemClock.uptimeMillis();
+        GameWorld.ItemType it = k.item;
+        if (it != hudItem[p]) {
+            // New pick-up from an empty slot spins the roulette; any other change shows at once
+            hudItemAt[p] = hudItem[p] == GameWorld.ItemType.NONE ? now : now - 5000L;
+            hudItem[p] = it;
+        }
+        boolean has = it != GameWorld.ItemType.NONE;
+        float box = 80f * s;
+        rf.set(cx - box / 2f, top, cx + box / 2f, top + box);
+        pFill.setColor(has ? 0xD0122868 : 0x70122868);
+        c.drawRoundRect(rf, 18f * s, 18f * s, pFill);
+        pStroke.setColor(has ? 0xFFFFE14A : 0x80FFFFFF);
+        pStroke.setStrokeWidth(3f * s);
+        c.drawRoundRect(rf, 18f * s, 18f * s, pStroke);
+        if (!has) return;
+
+        long age = now - hudItemAt[p];
+        GameWorld.ItemType show = it;
+        float scale = 1f;
+        boolean rolling = age < 1000L;
+        if (rolling) {
+            show = ROULETTE[(int) ((age / 75L) % ROULETTE.length)];
+        } else if (age < 1220L) {
+            scale = 1f + 0.28f * (1f - (age - 1000L) / 220f);
+        }
+        Bitmap ic = renderer.itemIcon(show);
+        float isz = box * 0.88f * scale;
+        float cy = top + box / 2f;
+        if (ic != null) {
+            rf.set(cx - isz / 2f, cy - isz / 2f, cx + isz / 2f, cy + isz / 2f);
+            c.drawBitmap(ic, null, rf, pIcon);
+        } else {
+            drawOutlinedText(c, show.name(), cx, cy + 7f * s, 18f * s, Color.WHITE, Paint.Align.CENTER);
+        }
+        if (!rolling) {
+            drawOutlinedText(c, itemLabel(it), cx, top + box + 24f * s, 19f * s, 0xFFFFE14A, Paint.Align.CENTER);
+        }
+    }
+
+    private static String itemLabel(GameWorld.ItemType t) {
+        switch (t) {
+            case CHILI: return "TURBO CHILI";
+            case ROCKET: return "HOMING ROCKET";
+            case SHIELD: return "BUBBLE SHIELD";
+            case STAR: return "SUPER STAR";
+            case BOLT: return "THUNDER BOLT";
+            default: return "";
         }
     }
 
