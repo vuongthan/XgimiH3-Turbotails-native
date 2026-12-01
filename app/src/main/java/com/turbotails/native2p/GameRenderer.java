@@ -58,6 +58,11 @@ public class GameRenderer implements GLSurfaceView.Renderer {
     private final float[] camZ = new float[2];
     private final boolean[] camInit = new boolean[2];
 
+    /** Racer shown on the title-screen turntable (set by the HUD from the focused racer row), -1 = none. */
+    private volatile int showcaseRacer = -1;
+
+    public void setShowcaseRacer(int racerIdx) { showcaseRacer = racerIdx; }
+
     public GameRenderer(AssetManager assets, GameWorld world, InputManager input, Runnable onFrameTick) {
         this.assets = assets;
         this.world = world;
@@ -131,7 +136,80 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             } else {
                 renderViewport(0, 0, 0, width, height, dt);
             }
+
+            if (world.state == GameWorld.State.TITLE && showcaseRacer >= 0) {
+                renderShowcase(showcaseRacer);
+            }
         }
+    }
+
+    /**
+     * Title-screen turntable: the selected racer's kart + driver spinning on a podium in the
+     * right-hand panel (canvas area x 60..96%, y 10..62%; the HUD draws the name around it).
+     */
+    private void renderShowcase(int racerIdx) {
+        MeshData km = kartMeshes[racerIdx];
+        if (km == null) return;
+        int vx = Math.round(width * 0.60f);
+        int vw = Math.round(width * 0.36f);
+        int vy = Math.round(height * 0.38f); // GL origin is bottom-left
+        int vh = Math.round(height * 0.52f);
+        if (vw <= 0 || vh <= 0) return;
+
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+        GLES20.glViewport(vx, vy, vw, vh);
+        GLES20.glScissor(vx, vy, vw, vh);
+        int col = GameWorld.RACER_COLORS[racerIdx];
+        GLES20.glClearColor(0.03f + ((col >> 16) & 0xFF) / 2550f, 0.05f + ((col >> 8) & 0xFF) / 2550f,
+                0.14f + (col & 0xFF) / 2550f, 1f);
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+
+        Matrix.perspectiveM(matProj, 0, 36f, vw / (float) vh, 0.3f, 60f);
+        float ex = 0f, ey = 2.1f, ez = 6.4f;
+        Matrix.setLookAtM(matView, 0, ex, ey, ez, 0f, 0.75f, 0f, 0f, 1f, 0f);
+        Matrix.multiplyMM(matVP, 0, matProj, 0, matView, 0);
+
+        GLES20.glUseProgram(prog3d);
+        GLES20.glUniform3f(uCamPos, ex, ey, ez);
+        GLES20.glUniform3f(uSunDir, 0.35f, 0.85f, 0.55f);
+        GLES20.glUniform3fv(uFogColor, 1, world.track.fog, 0);
+        GLES20.glUniform1f(uFogDensity, 0f);
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
+
+        // Podium
+        Matrix.setIdentityM(matModel, 0);
+        Matrix.translateM(matModel, 0, 0f, -0.16f, 0f);
+        Matrix.rotateM(matModel, 0, (world.worldTime * 30f) % 360f, 0f, 1f, 0f);
+        Matrix.scaleM(matModel, 0, 2.7f, 0.12f, 2.7f);
+        GLES20.glUniform3f(uEmissive, 0.05f, 0.05f, 0.08f);
+        drawStaticBuffers(boxVbo, boxIbo, boxICount, matModel);
+        GLES20.glUniform3f(uEmissive, 0f, 0f, 0f);
+
+        // Kart + driver, slowly turning, wheels rolling and tail wagging
+        Matrix.setIdentityM(matModel, 0);
+        Matrix.rotateM(matModel, 0, (world.worldTime * 30f + 200f) % 360f, 0f, 1f, 0f);
+        float spinDeg = (world.worldTime * 220f) % 360f;
+        float steerDeg = (float) Math.sin(world.worldTime * 1.3f) * 18f;
+        GLES20.glDisable(GLES20.GL_CULL_FACE);
+        for (MeshData.Node nd : km.nodes) {
+            Matrix.setIdentityM(matNode, 0);
+            Matrix.translateM(matNode, 0, nd.trans[0], nd.trans[1], nd.trans[2]);
+            if (nd.name.startsWith("wheel_F")) {
+                Matrix.rotateM(matNode, 0, steerDeg, 0f, 1f, 0f);
+                Matrix.rotateM(matNode, 0, spinDeg, 1f, 0f, 0f);
+            } else if (nd.name.startsWith("wheel_R")) {
+                Matrix.rotateM(matNode, 0, spinDeg, 1f, 0f, 0f);
+            } else if (nd.name.startsWith("Wob_")) {
+                Matrix.rotateM(matNode, 0, (float) Math.sin(world.worldTime * 8f) * 14f, 0f, 1f, 0f);
+            }
+            Matrix.scaleM(matNode, 0, nd.scale[0], nd.scale[1], nd.scale[2]);
+            Matrix.multiplyMM(matTmp, 0, matModel, 0, matNode, 0);
+            drawNodeSubmeshes(km, nd, matTmp, 0f, 0f, 0f);
+        }
+        GLES20.glEnable(GLES20.GL_CULL_FACE);
+
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+        GLES20.glViewport(0, 0, width, height);
     }
 
     private void renderViewport(int playerSlot, int vx, int vy, int vw, int vh, float dt) {
@@ -161,6 +239,12 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         // 2. Camera setup
         float aspect = vw / (float) vh;
         GameWorld.Kart focus = world.getPlayerKart(playerSlot);
+        if (world.state == GameWorld.State.TITLE && showcaseRacer >= 0) {
+            // Title demo camera follows the racer currently being chosen
+            for (GameWorld.Kart k : world.karts) {
+                if (k.racerIdx == showcaseRacer) { focus = k; break; }
+            }
+        }
         float fov = (focus != null ? 60f + focus.camBoost * 9f : 62f);
         if (world.twoPlayer && world.splitTopBottom) fov += 4f;
         Matrix.perspectiveM(matProj, 0, fov, aspect, 0.5f, 950f);
