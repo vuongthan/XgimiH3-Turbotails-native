@@ -1,0 +1,37 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.turbotails.native2p'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.turbotails.native2p"
+        minSdk 24
+        targetSdk 34
+        versionCode 200
+        versionName "2.0.0-native"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+        debug {
+            applicationIdSuffix ""
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    androidResources {
+        noCompress 'ttmesh', 'tttrack', 'mp3'
+    }
+}
+
+dependencies {
+}
