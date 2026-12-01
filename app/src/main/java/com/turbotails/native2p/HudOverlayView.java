@@ -211,9 +211,90 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
         }
     }
 
+    // ================= Controller setup =================
+
+    private void startSetup() {
+        setupActive = true;
+        setupStep = 0;
+        setupModel = null;
+        setupDevName = "";
+        java.util.Arrays.fill(setupBind, 0);
+        setupFlash = "";
+        input.startCapture(this);
+    }
+
+    /** Remote OK: leave this action without a button and go on. */
+    private void skipSetupStep() {
+        setupBind[setupStep] = 0;
+        advanceSetup();
+    }
+
+    private void advanceSetup() {
+        setupStep++;
+        if (setupStep < PadMapping.COUNT) return;
+        input.stopCapture();
+        setupActive = false;
+        if (setupModel != null) {
+            input.getMapping().save(setupModel, setupBind.clone());
+            showToast("ĐÃ LƯU NÚT CHO " + setupDevName.toUpperCase(Locale.ROOT));
+        } else {
+            showToast("CHƯA BẤM NÚT NÀO · GIỮ NÚT MẶC ĐỊNH");
+        }
+    }
+
+    private void cancelSetup() {
+        input.stopCapture();
+        setupActive = false;
+        showToast("ĐÃ HỦY CÀI NÚT");
+    }
+
+    private void resetControllerMapping() {
+        input.getMapping().resetAll();
+        showToast("TAY CẦM: ĐÃ VỀ NÚT MẶC ĐỊNH");
+    }
+
+    private void showToast(String msg) {
+        exitToast = msg;
+        exitToastUntil = System.currentTimeMillis() + 2500;
+    }
+
+    private void flashSetup(String msg) {
+        setupFlash = msg;
+        setupFlashUntil = System.currentTimeMillis() + 1600;
+    }
+
+    /** A gamepad button / trigger pressed while recording (UI thread). */
+    @Override
+    public void onCaptured(android.view.InputDevice dev, int binding) {
+        synchronized (world) {
+            if (!setupActive || setupStep >= PadMapping.COUNT) return;
+            String model = PadMapping.modelKey(dev);
+            if (setupModel == null) {
+                setupModel = model;
+                setupDevName = dev != null ? dev.getName() : "tay cầm";
+            } else if (!model.equals(setupModel)) {
+                flashSetup("HÃY DÙNG CÙNG MỘT TAY CẦM");
+                postInvalidate();
+                return;
+            }
+            for (int i = 0; i < setupStep; i++) {
+                if (setupBind[i] == binding) {
+                    flashSetup("NÚT NÀY ĐÃ DÙNG CHO " + PadMapping.LABELS[i]);
+                    postInvalidate();
+                    return;
+                }
+            }
+            sound.playSfx(sound.sfxClick);
+            setupBind[setupStep] = binding;
+            advanceSetup();
+        }
+        postInvalidate();
+    }
+
     @Override
     public void onPausePressed() {
         synchronized (world) {
+            if (setupActive) return;
             if (world.state == GameWorld.State.RACE) {
                 pauseRow = 0;
                 world.state = GameWorld.State.PAUSED;
@@ -229,7 +310,9 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
     @Override
     public void onBackPressed() {
         synchronized (world) {
-            if (world.state == GameWorld.State.RACE) {
+            if (setupActive) {
+                cancelSetup();
+            } else if (world.state == GameWorld.State.RACE) {
                 pauseRow = 0;
                 world.state = GameWorld.State.PAUSED;
             } else if (world.state == GameWorld.State.PAUSED) {
@@ -289,9 +372,53 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
             }
         }
 
+        if (setupActive) drawSetupScreen(c, w, h);
+
         if (System.currentTimeMillis() < exitToastUntil) {
             drawPillToast(c, w / 2f, h * 0.90f, exitToast, h * 0.028f);
         }
+    }
+
+    private void drawSetupScreen(Canvas c, int w, int h) {
+        pFill.setColor(0xE6060B22);
+        c.drawRect(0, 0, w, h, pFill);
+
+        drawOutlinedText(c, "CÀI NÚT TAY CẦM", w / 2f, h * 0.11f, h * 0.06f, 0xFFFFE14A, Paint.Align.CENTER);
+        String who = setupModel == null ? "Bấm nút trên tay cầm bạn muốn dùng"
+                : "Tay cầm: " + setupDevName + "  (" + setupModel + ")";
+        drawOutlinedText(c, who, w / 2f, h * 0.17f, h * 0.026f, 0xFF7BE8FF, Paint.Align.CENTER);
+
+        float bw = w * 0.56f;
+        float bx = (w - bw) / 2f;
+        float bh = h * 0.082f;
+        float y = h * 0.22f;
+        for (int i = 0; i < PadMapping.COUNT; i++) {
+            boolean cur = i == setupStep;
+            boolean done = i < setupStep;
+            rf.set(bx, y, bx + bw, y + bh);
+            pFill.setColor(cur ? 0xFF2855D8 : 0xCC112055);
+            c.drawRoundRect(rf, 18, 18, pFill);
+            pStroke.setColor(cur ? 0xFFFFE14A : 0x60FFFFFF);
+            pStroke.setStrokeWidth(cur ? 6f : 2f);
+            c.drawRoundRect(rf, 18, 18, pStroke);
+
+            float ts = bh * 0.38f;
+            drawOutlinedText(c, (i + 1) + ". " + PadMapping.LABELS[i], bx + 26, y + bh * 0.64f, ts,
+                    cur ? Color.WHITE : 0xFFD0DCFF, Paint.Align.LEFT);
+            String right = done ? (setupBind[i] == 0 ? "bỏ qua" : PadMapping.describe(setupBind[i]))
+                    : cur ? "BẤM NÚT…" : "";
+            drawOutlinedText(c, right, bx + bw - 26, y + bh * 0.64f, ts,
+                    done ? 0xFF66F2A0 : 0xFFFFE14A, Paint.Align.RIGHT);
+            y += bh + h * 0.012f;
+        }
+
+        if (System.currentTimeMillis() < setupFlashUntil) {
+            drawOutlinedText(c, setupFlash, w / 2f, h * 0.83f, h * 0.03f, 0xFFFF7A7A, Paint.Align.CENTER);
+        }
+        drawOutlinedText(c, "Điều khiển TV:  OK = bỏ qua bước này   ·   BACK = hủy",
+                w / 2f, h * 0.90f, h * 0.026f, Color.WHITE, Paint.Align.CENTER);
+        drawOutlinedText(c, "Cần analog trái và D-pad luôn dùng để lái và di chuyển trong menu",
+                w / 2f, h * 0.95f, h * 0.022f, 0xFFB8C2CC, Paint.Align.CENTER);
     }
 
     private void drawTitleScreen(Canvas c, int w, int h) {
@@ -312,8 +439,8 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
                 : "Remote / Keyboard Ready (Connect Bluetooth Gamepad for 2P)";
         drawOutlinedText(c, ctrlInfo, padX, h * 0.205f, h * 0.020f, 0xFFB8F5C8, Paint.Align.LEFT);
 
-        float rowH = h * 0.095f;
-        float gapY = h * 0.018f;
+        float rowH = h * 0.085f;
+        float gapY = h * 0.014f;
         float y = h * 0.24f;
 
         // Row 0: Mode
@@ -339,15 +466,34 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
         // Row 4: Split Layout
         drawMenuRow(c, padX, y, panelW, rowH * 0.85f, "SPLIT",
                 world.splitTopBottom ? "TOP / BOTTOM" : "LEFT / RIGHT", titleRow == 4, 0xFF47369E);
+        y += rowH * 0.85f + gapY;
+
+        // Row 5: Controller setup (OK / ▶ = record buttons, ◀ = back to defaults)
+        drawMenuRow(c, padX, y, panelW, rowH * 0.85f, "TAY CẦM",
+                input.getMapping().hasAnyCustom() ? "NÚT RIÊNG · OK CÀI LẠI" : "CÀI NÚT (OK)",
+                titleRow == ROW_CONTROLLER, 0xFF8A4B12);
         y += rowH * 0.85f + gapY * 1.3f;
 
-        // Row 5: START RACE
-        drawButton(c, padX, y, panelW, rowH * 1.05f, "START RACE", titleRow == 5, 0xFF2FD27A, 0xFF0A2E1A);
+        // Row 6: START RACE
+        drawButton(c, padX, y, panelW, rowH * 1.05f, "START RACE", titleRow == ROW_START, 0xFF2FD27A, 0xFF0A2E1A);
+
+        // Right side: turntable of the racer being chosen (3D drawn by GameRenderer under this view)
+        boolean showP2 = is2P && titleRow == 3;
+        int shown = showP2 ? world.p2Racer : world.p1Racer;
+        renderer.setShowcaseRacer(shown);
+        float sx = w * 0.60f, sw = w * 0.36f;
+        rf.set(sx, h * 0.10f, sx + sw, h * 0.62f);
+        pStroke.setColor(GameWorld.RACER_COLORS[shown]);
+        pStroke.setStrokeWidth(5f);
+        c.drawRoundRect(rf, 22, 22, pStroke);
+        drawOutlinedText(c, (showP2 ? "P2 · " : "P1 · ") + GameWorld.RACER_NAMES[shown].toUpperCase(Locale.ROOT),
+                sx + sw / 2f, h * 0.085f, h * 0.045f, GameWorld.RACER_COLORS[shown], Paint.Align.CENTER);
+        drawOutlinedText(c, "◀ ▶ đổi nhân vật", sx + sw / 2f, h * 0.60f, h * 0.022f, 0xFFD0DCFF, Paint.Align.CENTER);
 
         // Right-side quick controls card
         float rx = w * 0.60f;
         float rw = w * 0.36f;
-        rf.set(rx, h * 0.65f, rx + rw, h * 0.93f);
+        rf.set(rx, h * 0.66f, rx + rw, h * 0.94f);
         pFill.setColor(0xC00A1436);
         c.drawRoundRect(rf, 24, 24, pFill);
         pStroke.setColor(0x88FFFFFF);
@@ -357,9 +503,10 @@ public class HudOverlayView extends View implements InputManager.MenuKeyListener
         float tx = rx + 24;
         float ts = h * 0.023f;
         drawOutlinedText(c, "CONTROLS (XGIMI H3)", tx, h * 0.705f, ts * 1.1f, 0xFFFFE14A, Paint.Align.LEFT);
-        drawOutlinedText(c, "Remote: ◀ ▶ Steer · OK Drift · ▲ Turbo · ▼ Item", tx, h * 0.76f, ts * 0.9f, Color.WHITE, Paint.Align.LEFT);
-        drawOutlinedText(c, "Gamepad: Stick/D-Pad · A Gas · RB/X Drift · Y Turbo · LB Item", tx, h * 0.81f, ts * 0.9f, Color.WHITE, Paint.Align.LEFT);
-        drawOutlinedText(c, "2P: 2 Pads, or Pad + Remote/WASD · Back = Pause", tx, h * 0.86f, ts * 0.9f, 0xFF8BE9FD, Paint.Align.LEFT);
+        drawOutlinedText(c, "Remote: ◀ ▶ Steer · OK Drift · ▲ Turbo · ▼ Item", tx, h * 0.755f, ts * 0.9f, Color.WHITE, Paint.Align.LEFT);
+        drawOutlinedText(c, "Gamepad: Stick/D-Pad · ✕/A Gas · □/X Drift · △/Y Turbo · L1 Item", tx, h * 0.80f, ts * 0.9f, Color.WHITE, Paint.Align.LEFT);
+        drawOutlinedText(c, "Nút khác? Menu TAY CẦM → bấm lần lượt từng nút", tx, h * 0.845f, ts * 0.9f, 0xFFFFC83D, Paint.Align.LEFT);
+        drawOutlinedText(c, "2P: 2 Pads, or Pad + Remote/WASD · Back = Pause", tx, h * 0.89f, ts * 0.9f, 0xFF8BE9FD, Paint.Align.LEFT);
     }
 
     private void drawMenuRow(Canvas c, float x, float y, float w, float h, String label, String val, boolean focused, int bg) {
