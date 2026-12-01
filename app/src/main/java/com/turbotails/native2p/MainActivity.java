@@ -40,7 +40,9 @@ public class MainActivity extends Activity {
         }
 
         glView = new GLSurfaceView(this);
-        glView.setEGLContextClientVersion(2);
+        // GLES 3 for instanced web scenery (Mali-G51 on the H3 supports 3.2); 24-bit depth for the 1.5 km view
+        glView.setEGLContextClientVersion(3);
+        glView.setEGLConfigChooser(8, 8, 8, 0, 24, 0);
         glView.setPreserveEGLContextOnPause(true);
         glView.getHolder().setFixedSize(1280, 720);
 
